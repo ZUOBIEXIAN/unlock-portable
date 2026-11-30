@@ -1,7 +1,7 @@
 ﻿param(
     [Parameter(Position = 0)][string]$SourcePath,
     [Parameter(Position = 1)][string]$DestinationPath,
-    [switch]$ScanOnly,
+    [Alias('s')][switch]$ScanOnly,
     [switch]$Help,
     [switch]$NoProgress,
     [switch]$Library,
@@ -12,11 +12,11 @@ $ErrorActionPreference = 'Stop'
 
 function Show-UnlockHelp {
     Write-Host @'
-用法：unlock <文件或文件夹> [输出路径] [-ScanOnly]
+用法：unlock <文件或文件夹> [输出路径] [-s]
 
   unlock "D:\资料\文件.docx"           原位解密单个文件
   unlock "D:\资料"                     递归识别并原位解密
-  unlock "D:\资料" -ScanOnly           只扫描，不写入
+  unlock "D:\资料" -s                  只扫描，不写入（-ScanOnly 也可用）
   unlock "D:\资料" -W 8                指定并行线程数（默认 4，范围 1-32）
   unlock "D:\资料\文件.docx" "D:\输出.docx"
   unlock "D:\资料" "D:\输出目录"      按相对路径导出匹配文件
@@ -41,6 +41,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Collections.Generic;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -61,6 +62,58 @@ namespace UnlockPortable {
     public static class EngineV2 {
         const int HeaderSize = 4096;
         const int Period = 512;
+        const uint FindFirstExLargeFetch = 2;
+        const uint FileAttributeDirectory = 0x10;
+        const uint FileAttributeReparsePoint = 0x400;
+        const int ErrorFileNotFound = 2;
+        const int ErrorNoMoreFiles = 18;
+        [ThreadStatic] static byte[] inspectHeader;
+        static readonly byte[] crcTable = CreateCrcTable();
+
+        static byte[] CreateCrcTable() {
+            byte[] table = new byte[256];
+            for (int value = 0; value < table.Length; value++) {
+                int next = value;
+                for (int bit = 0; bit < 8; bit++) next = (next >> 1) ^ ((next & 1) != 0 ? 0xe0 : 0);
+                table[value] = (byte)next;
+            }
+            return table;
+        }
+
+        static byte[] GetInspectHeader() {
+            if (inspectHeader == null) inspectHeader = new byte[512];
+            return inspectHeader;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct FindData {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint Reserved0;
+            public uint Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string FileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindFirstFileExW(string fileName, int infoLevel, out FindData findData,
+            int searchOp, IntPtr searchFilter, uint additionalFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindFirstFileW(string fileName, out FindData findData);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool FindNextFileW(IntPtr findHandle, out FindData findData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool FindClose(IntPtr findHandle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFileAttributesW(string path);
 
         static int ReadUpTo(Stream stream, byte[] bytes, int count) {
             int total = 0;
@@ -73,9 +126,7 @@ namespace UnlockPortable {
         }
 
         static byte CRCStep(byte state, byte value) {
-            int next = state ^ value;
-            for (int i = 0; i < 8; i++) next = (next >> 1) ^ ((next & 1) != 0 ? 0xe0 : 0);
-            return (byte)next;
+            return crcTable[state ^ value];
         }
 
         static byte HeaderCRC(byte[] header) {
@@ -86,7 +137,7 @@ namespace UnlockPortable {
         }
 
         static HeaderInfo InspectStream(FileStream stream, out byte[] header) {
-            header = new byte[512];
+            header = GetInspectHeader();
             long length = stream.Length;
             HeaderInfo info = new HeaderInfo {Kind = "Plain", Reason = "未发现加密头", FileBytes = length};
             int count = ReadUpTo(stream, header, 26);
@@ -271,23 +322,55 @@ namespace UnlockPortable {
             Regex temporaryPattern = new Regex("^unlock_[0-9a-f]{32}_.+\\.tmp$", RegexOptions.IgnoreCase);
             Stack<string> pending = new Stack<string>();
             List<string> candidates = new List<string>();
-            pending.Push(root);
+            uint rootAttributes = GetFileAttributesW(root);
+            if (rootAttributes == UInt32.MaxValue) {
+                result.Errors++;
+                result.Issues.Add("读取失败：" + root + " — " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+                return result;
+            }
+            if ((rootAttributes & FileAttributeReparsePoint) != 0) {
+                result.Links++;
+                return result;
+            }
+            if ((rootAttributes & FileAttributeDirectory) == 0) candidates.Add(root);
+            else pending.Push(root);
             while (pending.Count > 0) {
                 WaitWhilePaused();
                 if (CancelRequested) throw new OperationCanceledException("扫描已取消");
                 string directory = pending.Pop();
-                string[] entries;
-                try { entries = Directory.GetFileSystemEntries(directory); }
-                catch (Exception ex) { result.Errors++; result.Issues.Add("目录读取失败：" + directory + " — " + ex.GetBaseException().Message); continue; }
-                foreach (string entry in entries) {
-                    FileAttributes attributes;
-                    try { attributes = File.GetAttributes(entry); }
-                    catch (Exception ex) { result.Errors++; result.Issues.Add("读取失败：" + entry + " — " + ex.GetBaseException().Message); continue; }
-                    if ((attributes & FileAttributes.ReparsePoint) != 0) { result.Links++; continue; }
-                    if ((attributes & FileAttributes.Directory) != 0) { pending.Push(entry); continue; }
-                    if (temporaryPattern.IsMatch(Path.GetFileName(entry))) continue;
-                    candidates.Add(entry);
+                FindData data;
+                string pattern = Path.Combine(directory, "*");
+                IntPtr handle = FindFirstFileExW(pattern, 0, out data, 0, IntPtr.Zero, FindFirstExLargeFetch);
+                if (handle == new IntPtr(-1)) {
+                    int firstError = Marshal.GetLastWin32Error();
+                    if (firstError == 87 || firstError == 50)
+                        handle = FindFirstFileW(pattern, out data);
                 }
+                if (handle == new IntPtr(-1)) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ErrorFileNotFound && error != ErrorNoMoreFiles) {
+                        result.Errors++;
+                        result.Issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
+                    }
+                    continue;
+                }
+                try {
+                    do {
+                        WaitWhilePaused();
+                        if (CancelRequested) throw new OperationCanceledException("扫描已取消");
+                        string name = data.FileName;
+                        if (name == "." || name == "..") continue;
+                        string entry = Path.Combine(directory, name);
+                        if ((data.Attributes & FileAttributeReparsePoint) != 0) { result.Links++; continue; }
+                        if ((data.Attributes & FileAttributeDirectory) != 0) { pending.Push(entry); continue; }
+                        if (!temporaryPattern.IsMatch(name)) candidates.Add(entry);
+                    } while (FindNextFileW(handle, out data));
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ErrorNoMoreFiles) {
+                        result.Errors++;
+                        result.Issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
+                    }
+                } finally { FindClose(handle); }
             }
             job.Total = candidates.Count;
 
