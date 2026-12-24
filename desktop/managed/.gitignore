@@ -1,6 +1,6 @@
 bin/
 obj/
 dist/
+release/
 *.exe
-!release/UnlockPortable.exe
 *.pdb

@@ -1,7 +1,14 @@
 param([string]$OutputPath)
 $ErrorActionPreference = 'Stop'
-$gcc = 'D:\Compilation_dependencies\msys64\mingw64\bin\g++.exe'
-if (-not (Test-Path $gcc)) { throw "MinGW g++ not found: $gcc" }
+$gccCandidates = @(
+    'D:\Compilation_dependencies\msys64\mingw64\bin\g++.exe',
+    'C:\msys64\mingw64\bin\g++.exe',
+    'D:\msys64\mingw64\bin\g++.exe'
+)
+$gccCmd = Get-Command g++.exe -ErrorAction SilentlyContinue
+if ($gccCmd) { $gccCandidates += $gccCmd.Source }
+$gcc = $gccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $gcc) { throw 'MinGW g++ not found. Install MSYS2 (mingw-w64 mingw64 g++) and add its mingw64\bin to PATH, or place g++.exe at D:\Compilation_dependencies\msys64\mingw64\bin\g++.exe' }
 $source = Join-Path $PSScriptRoot 'UnlockPortable.cpp'
 $outputDir = Join-Path $PSScriptRoot 'release'
 $output = if ($OutputPath) { $OutputPath } else { Join-Path $outputDir 'UnlockPortable-Native.exe' }
