@@ -45,7 +45,7 @@ function Show-UnlockHelp {
 '@
 }
 
-if ($Help -or $SourcePath -in @('--help', '-h', '/?') -or (-not $SourcePath -and -not $Library -and -not $MonitorStatus -and -not $MonitorStop)) {
+if ($Help -or $SourcePath -in @('--help', '-h', '/?') -or (-not $SourcePath -and -not $Library -and -not $Monitor -and -not $MonitorWorker -and -not $MonitorStatus -and -not $MonitorStop)) {
     Show-UnlockHelp
     exit 0
 }
@@ -924,6 +924,7 @@ if ($Library) { return }
 try {
     [UnlockPortable.EngineV2]::InstallCancelHandler()
     if ($MonitorStatus) { Show-MonitorStatus }
+    if (($Monitor -or $MonitorWorker) -and -not $SourcePath) { throw '缺少要监控的文件夹路径。用法：unlock <文件夹> -M' }
     if ($MonitorStop) {
         $stopRoot = $null
         if ($SourcePath) {
