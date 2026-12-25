@@ -696,9 +696,11 @@ function Start-UnlockMonitorWorker([string]$Root) {
     $dir = Get-UnlockMonitorDir
     $logPath = Join-Path $dir ('monitor-' + (Get-UnlockMonitorKey $Root) + '.log')
     $core = Join-Path $PSScriptRoot 'unlock-core.ps1'
-    $commandLine = 'cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $core + '" -MonitorWorker "' + $Root + '" -W ' + $W + ' >> "' + $logPath + '" 2>&1'
-    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine }
-    if ($created.ReturnValue -ne 0) { throw "后台监控启动失败（Win32_Process.Create 返回 $($created.ReturnValue)）。" }
+    $errPath = $logPath + '.err'
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $core + '" -MonitorWorker "' + $Root + '" -W ' + $W
+    $started = Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError $errPath -PassThru -ErrorAction Stop
+    if ($started.HasExited) { throw "后台监控进程启动后立即退出，请查看日志：$logPath" }
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {
         $state = Get-UnlockMonitorStateFor $Root
