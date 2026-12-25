@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,7 @@ constexpr WORD IDI_APP_ICON = 101;
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_TASK_PROGRESS = WM_APP + 2;
 constexpr UINT WM_TASK_DONE = WM_APP + 3;
+constexpr UINT WM_MONITOR_DONE = WM_APP + 4;
 constexpr UINT_PTR PROGRESS_CLOSE_TIMER = 1;
 constexpr UINT ID_TRAY = 1;
 constexpr UINT ID_OPEN = 100;
@@ -35,6 +37,7 @@ constexpr UINT ID_FILE_DECRYPT = 108;
 constexpr UINT ID_FOLDER_SCAN = 109;
 constexpr UINT ID_FOLDER_DECRYPT = 110;
 constexpr UINT ID_SETTINGS = 111;
+constexpr UINT ID_MONITOR_STOP = 112;
 constexpr int IDC_PATH = 201;
 constexpr int IDC_PICK_FILE = 202;
 constexpr int IDC_PICK_FOLDER = 203;
@@ -44,6 +47,13 @@ constexpr int IDC_CANCEL = 206;
 constexpr int IDC_PROGRESS = 207;
 constexpr int IDC_STATUS = 208;
 constexpr int IDC_RESULTS = 209;
+constexpr int IDC_MONITOR = 210;
+constexpr int IDC_MONITOR_LIST = 211;
+constexpr int IDC_MONITOR_STOP_ONE = 212;
+constexpr int IDC_MONITOR_STOP_ALL = 213;
+constexpr int IDC_MONITOR_PATH = 214;
+constexpr int IDC_MONITOR_PICK = 215;
+constexpr int IDC_MONITOR_CLOSE = 216;
 constexpr uint64_t HEADER_SIZE = 4096;
 
 struct ItemResult { std::wstring path, state, detail; };
@@ -60,6 +70,18 @@ CloseBehavior g_closeBehavior = CloseBehavior::Ask;
 int g_currentProgress = 0;
 std::wstring g_currentStatus = L"选择文件或文件夹开始。";
 std::vector<ItemResult> g_resultsData;
+HWND g_monitorButton = nullptr;
+HWND g_monitorList = nullptr;
+HWND g_monitorDialog = nullptr;
+HINSTANCE g_instance = nullptr;
+struct MonitorEntry {
+    std::wstring root;
+    std::wstring started;
+    HANDLE stopEvent = nullptr;
+};
+std::vector<MonitorEntry*> g_monitors;
+bool g_startedInMonitorMode = false;
+std::wstring g_startupMonitorRoot;
 
 std::wstring SettingsPath() {
     wchar_t appData[MAX_PATH]{};
@@ -317,6 +339,198 @@ void Enumerate(const std::wstring& root, std::vector<std::wstring>& files) {
     }
 }
 
+std::wstring MonitorDir() {
+    wchar_t localAppData[MAX_PATH]{};
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (!length || length >= MAX_PATH) return L"";
+    std::wstring dir = std::wstring(localAppData) + L"\\Programs\\unlock-cli";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    return dir;
+}
+
+std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty()) return "";
+    int needed = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return "";
+    std::string result(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, result.data(), needed, nullptr, nullptr);
+    return result;
+}
+
+std::string JsonEscapeUtf8(const std::wstring& value) {
+    std::string out;
+    for (char c : WideToUtf8(value)) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out += c;
+    }
+    return out;
+}
+
+std::string MonitorKey(const std::wstring& rootIn) {
+    std::wstring root = rootIn;
+    while (root.size() > 1 && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+    for (auto& c : root) c = towlower(c);
+    std::string bytes = WideToUtf8(root);
+    std::string key = "root";
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        BCryptHashData(hash, reinterpret_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0);
+        std::array<uint8_t, 32> digest{};
+        BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+        const char* hex = "0123456789abcdef";
+        key.clear();
+        for (int i = 0; i < 6; ++i) { key += hex[digest[i] >> 4]; key += hex[digest[i] & 15]; }
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    return key;
+}
+
+std::wstring MonitorStatePathFor(const std::wstring& root) {
+    std::string key = MonitorKey(root);
+    return MonitorDir() + L"\\monitor-state-" + std::wstring(key.begin(), key.end()) + L".json";
+}
+
+std::wstring MonitorStopPathFor(const std::wstring& root) {
+    std::string key = MonitorKey(root);
+    return MonitorDir() + L"\\monitor-stop-" + std::wstring(key.begin(), key.end()) + L".flag";
+}
+
+bool PidAlive(DWORD pid) {
+    if (!pid) return false;
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!handle) return false;
+    DWORD code = 0;
+    BOOL ok = GetExitCodeProcess(handle, &code);
+    CloseHandle(handle);
+    return ok && code == STILL_ACTIVE;
+}
+
+DWORD ReadMonitorStatePid(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    std::vector<char> data(8192);
+    DWORD got = 0;
+    ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &got, nullptr);
+    CloseHandle(file);
+    std::string text(data.data(), got);
+    size_t pos = text.find("\"Pid\"");
+    if (pos == std::string::npos) return 0;
+    pos = text.find(':', pos);
+    if (pos == std::string::npos) return 0;
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
+    return static_cast<DWORD>(strtoul(text.c_str() + pos, nullptr, 10));
+}
+
+bool MonitorStateAliveFor(const std::wstring& root) {
+    return PidAlive(ReadMonitorStatePid(MonitorStatePathFor(root)));
+}
+
+void RemoveMonitorFiles(const std::wstring& root) {
+    DeleteFileW(MonitorStatePathFor(root).c_str());
+    DeleteFileW(MonitorStopPathFor(root).c_str());
+}
+
+void WriteMonitorState(const std::wstring& root) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t started[64]{};
+    swprintf_s(started, L"%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string json = "{\"Pid\": " + std::to_string(GetCurrentProcessId()) + ", \"Root\": \"" + JsonEscapeUtf8(root) +
+        "\", \"Started\": \"" + WideToUtf8(started) + "\", \"Workers\": 1}";
+    HANDLE file = CreateFileW(MonitorStatePathFor(root).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
+    DWORD written = 0;
+    WriteFile(file, bom, 3, &written, nullptr);
+    WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
+int MonitorDecryptPass(const std::wstring& root, HANDLE stopEvent) {
+    std::vector<std::wstring> files;
+    Enumerate(root, files);
+    int decrypted = 0;
+    for (const auto& file : files) {
+        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) break;
+        std::wstring reason;
+        if (InspectFile(file, reason) == Inspect::Supported) {
+            std::wstring error;
+            if (DecryptFile(file, [](uint64_t, uint64_t) {}, error)) {
+                ++decrypted;
+                ReportResult(file, L"已解密", L"监控自动解密");
+            } else {
+                ReportResult(file, L"失败", error);
+            }
+        }
+    }
+    return decrypted;
+}
+
+void MonitorWorker(MonitorEntry* entry) {
+    std::wstring root = entry->root;
+    HANDLE stopEvent = entry->stopEvent;
+    WriteMonitorState(root);
+    HANDLE dirHandle = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    HANDLE eventHandle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    OVERLAPPED ov{};
+    ov.hEvent = eventHandle;
+    std::vector<char> buffer(64 * 1024);
+    auto armWatch = [&]() -> bool {
+        if (dirHandle == INVALID_HANDLE_VALUE || !eventHandle) return false;
+        ResetEvent(eventHandle);
+        return ReadDirectoryChangesW(dirHandle, buffer.data(), static_cast<DWORD>(buffer.size()), TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            nullptr, &ov, nullptr) != FALSE;
+    };
+    bool armed = armWatch();
+    MonitorDecryptPass(root, stopEvent);
+    ReportStatus(L"正在监控：" + root, 100);
+    auto lastSafety = std::chrono::steady_clock::now();
+    auto stopped = [&]() {
+        return (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) ||
+            GetFileAttributesW(MonitorStopPathFor(root).c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    while (!stopped()) {
+        bool byEvent = false;
+        if (armed && eventHandle) {
+            if (WaitForSingleObject(eventHandle, 1000) == WAIT_OBJECT_0) {
+                DWORD bytes = 0;
+                GetOverlappedResult(dirHandle, &ov, &bytes, FALSE);
+                byEvent = true;
+                while (true) {
+                    if (!armWatch()) { armed = false; break; }
+                    if (WaitForSingleObject(eventHandle, 500) != WAIT_OBJECT_0) { armed = true; break; }
+                    GetOverlappedResult(dirHandle, &ov, &bytes, FALSE);
+                }
+                if (!armed) armed = armWatch();
+            }
+        } else {
+            if (stopEvent) WaitForSingleObject(stopEvent, 1000);
+            armed = armWatch();
+        }
+        bool safetyDue = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - lastSafety).count() >= 60;
+        if (!byEvent && !safetyDue) continue;
+        lastSafety = std::chrono::steady_clock::now();
+        if (stopped()) break;
+        int decrypted = MonitorDecryptPass(root, stopEvent);
+        if (decrypted > 0) ReportStatus(L"监控中：自动解密 " + std::to_wstring(decrypted) + L" 个 · " + root, 100);
+    }
+    if (dirHandle != INVALID_HANDLE_VALUE) CloseHandle(dirHandle);
+    if (eventHandle) CloseHandle(eventHandle);
+    RemoveMonitorFiles(root);
+    if (stopEvent) CloseHandle(stopEvent);
+    PostMessageW(g_main, WM_MONITOR_DONE, 0, reinterpret_cast<LPARAM>(entry));
+}
+
 void RunTaskWorker(std::vector<std::wstring> roots, bool decrypt) {
     std::vector<std::wstring> files;
     for (const auto& root : roots) Enumerate(root, files);
@@ -366,8 +580,8 @@ std::wstring ChooseFile() {
     wchar_t file[MAX_PATH]{}; OPENFILENAMEW ofn{sizeof(ofn)}; ofn.hwndOwner = g_main; ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.lpstrTitle = L"选择要扫描或解密的文件"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     return GetOpenFileNameW(&ofn) ? file : L"";
 }
-std::wstring ChooseFolder() {
-    BROWSEINFOW bi{}; bi.hwndOwner = g_main; bi.lpszTitle = L"选择要递归扫描的文件夹"; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+std::wstring ChooseFolder(HWND owner) {
+    BROWSEINFOW bi{}; bi.hwndOwner = owner; bi.lpszTitle = L"选择要递归扫描的文件夹"; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pid = SHBrowseForFolderW(&bi); if (!pid) return L"";
     wchar_t path[MAX_PATH]{}; SHGetPathFromIDListW(pid, path); CoTaskMemFree(pid); return path;
 }
@@ -375,6 +589,84 @@ std::wstring ChooseFolder() {
 bool ConfirmDecrypt(HWND owner) {
     return MessageBoxW(owner, L"检测到支持的加密文件后，将在验证解密结果后原位替换原文件。重要文件请先备份。继续吗？",
         L"确认原位解密", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+void UpdateTrayTip(const std::wstring& text) {
+    NOTIFYICONDATAW n = g_nid;
+    n.uFlags = NIF_TIP;
+    wcsncpy_s(n.szTip, text.c_str(), 127);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+void RefreshMonitorList() {
+    if (!g_monitorList) return;
+    ListView_DeleteAllItems(g_monitorList);
+    for (size_t i = 0; i < g_monitors.size(); ++i) {
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = static_cast<int>(i);
+        item.pszText = const_cast<wchar_t*>(g_monitors[i]->root.c_str());
+        ListView_InsertItem(g_monitorList, &item);
+        ListView_SetItemText(g_monitorList, static_cast<int>(i), 1, const_cast<wchar_t*>(L"监控中"));
+        ListView_SetItemText(g_monitorList, static_cast<int>(i), 2, const_cast<wchar_t*>(g_monitors[i]->started.c_str()));
+    }
+}
+
+void UpdateMonitorTrayTip() {
+    if (g_monitors.empty()) UpdateTrayTip(L"Unlock Portable");
+    else UpdateTrayTip(L"正在监控 " + std::to_wstring(g_monitors.size()) + L" 个文件夹");
+}
+
+void StopMonitorEntry(MonitorEntry* entry, bool showPanel) {
+    if (!entry || !entry->stopEvent) return;
+    SetEvent(entry->stopEvent);
+    if (showPanel) { ShowWindow(g_main, SW_SHOW); SetForegroundWindow(g_main); }
+}
+
+void StopAllMonitors(bool showPanel) {
+    for (auto* entry : g_monitors) if (entry->stopEvent) SetEvent(entry->stopEvent);
+    if (showPanel) { ShowWindow(g_main, SW_SHOW); SetForegroundWindow(g_main); }
+}
+
+std::wstring NormalizeMonitorRoot(std::wstring value) {
+    while (value.size() > 1 && (value.back() == L'\\' || value.back() == L'/')) value.pop_back();
+    for (auto& c : value) c = towlower(c);
+    return value;
+}
+
+bool StartMonitor(std::wstring root, bool confirm) {
+    wchar_t fullPath[32768]{};
+    DWORD length = GetFullPathNameW(root.c_str(), 32768, fullPath, nullptr);
+    if (length && length < 32768) root = fullPath;
+    DWORD attr = GetFileAttributesW(root.c_str());
+    if (!length || attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (IsWindowVisible(g_main)) MessageBoxW(g_main, L"请选择有效的文件夹。", L"Unlock", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    for (auto* entry : g_monitors) {
+        if (NormalizeMonitorRoot(entry->root) == NormalizeMonitorRoot(root)) {
+            if (IsWindowVisible(g_main)) MessageBoxW(g_main, L"该文件夹已在监控中，重复启动已拒绝。", L"Unlock", MB_OK | MB_ICONINFORMATION);
+            return false;
+        }
+    }
+    if (MonitorStateAliveFor(root)) {
+        if (IsWindowVisible(g_main)) MessageBoxW(g_main, L"该文件夹已在监控中（可能由命令行版启动），重复启动已拒绝。", L"Unlock", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    if (confirm && !ConfirmDecrypt(g_monitorDialog ? g_monitorDialog : g_main)) return false;
+    RemoveMonitorFiles(root);
+    auto* entry = new MonitorEntry;
+    entry->root = root;
+    entry->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t started[64]{};
+    swprintf_s(started, L"%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    entry->started = started;
+    g_monitors.push_back(entry);
+    RefreshMonitorList();
+    UpdateMonitorTrayTip();
+    SetStatus(L"正在监控：" + root, 100);
+    std::thread(MonitorWorker, entry).detach();
+    return true;
 }
 
 void RunChosen(const std::wstring& path, bool decrypt) {
@@ -394,8 +686,91 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu), L"选择文件");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(folderMenu), L"选择文件夹");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); AppendMenuW(menu, MF_STRING | (g_busy ? MF_ENABLED : MF_GRAYED), ID_CANCEL, L"取消当前任务");
+    if (!g_monitors.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < g_monitors.size(); ++i) {
+            AppendMenuW(menu, MF_STRING, ID_MONITOR_STOP + static_cast<UINT>(i), (L"停止监控：" + g_monitors[i]->root).c_str());
+        }
+    }
     AppendMenuW(menu, MF_STRING, ID_EXIT, L"退出");
     POINT p; GetCursorPos(&p); SetForegroundWindow(g_main); TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, g_main, nullptr); DestroyMenu(menu);
+}
+
+void CreateMonitorDialogControls(HWND hwnd) {
+    HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    std::vector<HWND> controls;
+    controls.push_back(CreateWindowW(L"STATIC", L"监控目录：", WS_CHILD | WS_VISIBLE, 16, 14, 200, 20, hwnd, nullptr, nullptr, nullptr));
+    g_monitorList = CreateWindowW(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, 16, 40, 608, 150, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_LIST), nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(g_monitorList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = const_cast<wchar_t*>(L"目录"); col.cx = 350; ListView_InsertColumn(g_monitorList, 0, &col);
+    col.pszText = const_cast<wchar_t*>(L"状态"); col.cx = 100; ListView_InsertColumn(g_monitorList, 1, &col);
+    col.pszText = const_cast<wchar_t*>(L"启动时间"); col.cx = 150; ListView_InsertColumn(g_monitorList, 2, &col);
+    controls.push_back(g_monitorList);
+    controls.push_back(CreateWindowW(L"STATIC", L"文件夹：", WS_CHILD | WS_VISIBLE, 16, 206, 200, 20, hwnd, nullptr, nullptr, nullptr));
+    HWND pathEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY, 16, 228, 430, 26, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_PATH), nullptr, nullptr);
+    controls.push_back(pathEdit);
+    controls.push_back(CreateWindowW(L"BUTTON", L"选择文件夹", WS_CHILD | WS_VISIBLE, 458, 226, 150, 30, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_PICK), nullptr, nullptr));
+    controls.push_back(CreateWindowW(L"BUTTON", L"添加监控", WS_CHILD | WS_VISIBLE, 16, 270, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR), nullptr, nullptr));
+    controls.push_back(CreateWindowW(L"BUTTON", L"停止所选", WS_CHILD | WS_VISIBLE, 138, 270, 120, 32, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_STOP_ONE), nullptr, nullptr));
+    controls.push_back(CreateWindowW(L"BUTTON", L"停止全部", WS_CHILD | WS_VISIBLE, 270, 270, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_STOP_ALL), nullptr, nullptr));
+    controls.push_back(CreateWindowW(L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE, 496, 270, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_CLOSE), nullptr, nullptr));
+    for (HWND h : controls) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (g_path) {
+        wchar_t p[32768]{};
+        GetWindowTextW(g_path, p, 32768);
+        if (*p) SetWindowTextW(pathEdit, p);
+    }
+}
+
+LRESULT CALLBACK MonitorDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CREATE) { CreateMonitorDialogControls(hwnd); return 0; }
+    if (msg == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
+    if (msg == WM_DESTROY) { g_monitorDialog = nullptr; g_monitorList = nullptr; return 0; }
+    if (msg == WM_COMMAND) {
+        switch (LOWORD(wp)) {
+        case IDC_MONITOR_PICK: {
+            auto p = ChooseFolder(hwnd);
+            if (!p.empty()) SetWindowTextW(GetDlgItem(hwnd, IDC_MONITOR_PATH), p.c_str());
+            return 0;
+        }
+        case IDC_MONITOR: {
+            wchar_t p[32768]{};
+            GetWindowTextW(GetDlgItem(hwnd, IDC_MONITOR_PATH), p, 32768);
+            if (*p) StartMonitor(p, true);
+            else MessageBoxW(hwnd, L"请选择文件夹。", L"Unlock", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case IDC_MONITOR_STOP_ONE: {
+            int index = ListView_GetNextItem(g_monitorList, -1, LVNI_SELECTED);
+            if (index >= 0 && index < static_cast<int>(g_monitors.size())) StopMonitorEntry(g_monitors[index], false);
+            else MessageBoxW(hwnd, L"请选择要停止的监控目录。", L"Unlock", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case IDC_MONITOR_STOP_ALL: StopAllMonitors(false); return 0;
+        case IDC_MONITOR_CLOSE: DestroyWindow(hwnd); return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ShowMonitorConfigDialog() {
+    if (g_monitorDialog) { ShowWindow(g_monitorDialog, SW_SHOW); SetForegroundWindow(g_monitorDialog); return; }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = MonitorDialogProc;
+    wc.hInstance = g_instance;
+    wc.lpszClassName = L"UnlockMonitorConfigDialog";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&wc);
+    RECT mainRect{};
+    GetWindowRect(g_main, &mainRect);
+    int width = 640, height = 340;
+    int x = mainRect.left + static_cast<int>(std::max(0L, (mainRect.right - mainRect.left - width) / 2));
+    int y = mainRect.top + static_cast<int>(std::max(0L, (mainRect.bottom - mainRect.top - height) / 2));
+    g_monitorDialog = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"监控配置", WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, width, height, g_main, nullptr, g_instance, nullptr);
+    if (g_monitorDialog) RefreshMonitorList();
 }
 
 void CreateMainControls(HWND hwnd) {
@@ -408,6 +783,7 @@ void CreateMainControls(HWND hwnd) {
     CreateWindowW(L"BUTTON", L"仅扫描", WS_CHILD | WS_VISIBLE, 24, 120, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_SCAN), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"扫描并解密", WS_CHILD | WS_VISIBLE, 136, 120, 132, 34, hwnd, reinterpret_cast<HMENU>(IDC_DECRYPT), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_DISABLED, 280, 120, 86, 34, hwnd, reinterpret_cast<HMENU>(IDC_CANCEL), nullptr, nullptr);
+    g_monitorButton = CreateWindowW(L"BUTTON", L"监控配置", WS_CHILD | WS_VISIBLE, 378, 120, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_MONITOR), nullptr, nullptr);
     g_results = CreateWindowW(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL, 24, 174, 786, 244, hwnd, reinterpret_cast<HMENU>(IDC_RESULTS), nullptr, nullptr);
     ListView_SetExtendedListViewStyle(g_results, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -416,7 +792,7 @@ void CreateMainControls(HWND hwnd) {
     col.pszText = const_cast<wchar_t*>(L"信息"); col.cx = 280; ListView_InsertColumn(g_results, 2, &col);
     g_status = CreateWindowW(L"STATIC", L"选择文件或文件夹开始。", WS_CHILD | WS_VISIBLE, 24, 432, 786, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS), nullptr, nullptr);
     g_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 24, 458, 786, 14, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
-    for (HWND h : {settings, g_path, b, f, GetDlgItem(hwnd, IDC_SCAN), GetDlgItem(hwnd, IDC_DECRYPT), GetDlgItem(hwnd, IDC_CANCEL), g_results, g_status}) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    for (HWND h : {settings, g_path, b, f, GetDlgItem(hwnd, IDC_SCAN), GetDlgItem(hwnd, IDC_DECRYPT), GetDlgItem(hwnd, IDC_CANCEL), g_monitorButton, g_results, g_status}) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
 LRESULT CALLBACK ProgressProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -445,19 +821,38 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    if (msg == WM_MONITOR_DONE) {
+        auto* entry = reinterpret_cast<MonitorEntry*>(lp);
+        g_monitors.erase(std::remove(g_monitors.begin(), g_monitors.end(), entry), g_monitors.end());
+        delete entry;
+        RefreshMonitorList();
+        UpdateMonitorTrayTip();
+        SetStatus(g_monitors.empty() ? L"监控已停止。" : (L"正在监控 " + std::to_wstring(g_monitors.size()) + L" 个文件夹。"), 100);
+        if (g_startedInMonitorMode && g_monitors.empty()) DestroyWindow(hwnd);
+        return 0;
+    }
     if (msg == WM_TRAY) { if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) ShowTrayMenu(); else if (lp == WM_LBUTTONDBLCLK) ShowWindow(hwnd, SW_SHOW); return 0; }
     if (msg == WM_COMMAND) {
+        if (LOWORD(wp) >= ID_MONITOR_STOP && LOWORD(wp) < ID_MONITOR_STOP + g_monitors.size()) {
+            StopMonitorEntry(g_monitors[LOWORD(wp) - ID_MONITOR_STOP], true);
+            return 0;
+        }
         switch (LOWORD(wp)) {
         case ID_OPEN: ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); return 0;
         case ID_SETTINGS: ShowSettings(hwnd); return 0;
         case ID_TRAY + 10: ShowProgressAtBottomRight(true); return 0;
         case IDC_PICK_FILE: { auto p = ChooseFile(); if (!p.empty()) SetWindowTextW(g_path, p.c_str()); return 0; }
-        case IDC_PICK_FOLDER: { auto p = ChooseFolder(); if (!p.empty()) SetWindowTextW(g_path, p.c_str()); return 0; }
+        case IDC_PICK_FOLDER: { auto p = ChooseFolder(hwnd); if (!p.empty()) SetWindowTextW(g_path, p.c_str()); return 0; }
         case IDC_SCAN: case IDC_DECRYPT: { wchar_t p[32768]{}; GetWindowTextW(g_path, p, 32768); if (*p) RunChosen(p, LOWORD(wp) == IDC_DECRYPT); else MessageBoxW(hwnd, L"请选择有效的文件或文件夹。", L"Unlock", MB_OK | MB_ICONINFORMATION); return 0; }
         case ID_FILE_SCAN: case ID_FILE_DECRYPT: { auto p = ChooseFile(); RunChosen(p, LOWORD(wp) == ID_FILE_DECRYPT); return 0; }
-        case ID_FOLDER_SCAN: case ID_FOLDER_DECRYPT: { auto p = ChooseFolder(); RunChosen(p, LOWORD(wp) == ID_FOLDER_DECRYPT); return 0; }
+        case ID_FOLDER_SCAN: case ID_FOLDER_DECRYPT: { auto p = ChooseFolder(hwnd); RunChosen(p, LOWORD(wp) == ID_FOLDER_DECRYPT); return 0; }
+        case IDC_MONITOR: ShowMonitorConfigDialog(); return 0;
         case ID_CANCEL: SetEvent(g_cancel); return 0;
-        case ID_EXIT: if (g_busy) { g_exitAfter = true; SetEvent(g_cancel); } else { g_exitAfter = true; DestroyWindow(hwnd); } return 0;
+        case ID_EXIT: {
+            for (auto* entry : g_monitors) { if (entry->stopEvent) SetEvent(entry->stopEvent); RemoveMonitorFiles(entry->root); }
+            if (g_busy) { g_exitAfter = true; SetEvent(g_cancel); } else { g_exitAfter = true; DestroyWindow(hwnd); }
+            return 0;
+        }
         case IDC_CANCEL: SetEvent(g_cancel); return 0;
         }
     }
@@ -469,7 +864,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else { g_exitAfter = true; Shell_NotifyIconW(NIM_DELETE, &g_nid); DestroyWindow(hwnd); }
         return 0;
     }
-    if (msg == WM_DESTROY) { Shell_NotifyIconW(NIM_DELETE, &g_nid); PostQuitMessage(0); return 0; }
+    if (msg == WM_DESTROY) { for (auto* entry : g_monitors) RemoveMonitorFiles(entry->root); Shell_NotifyIconW(NIM_DELETE, &g_nid); PostQuitMessage(0); return 0; }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -491,8 +886,10 @@ int SelfTest(const wchar_t* encrypted, const wchar_t* expected) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    g_instance = instance;
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc == 4 && wcscmp(argv[1], L"--self-test") == 0) { int r = SelfTest(argv[2], argv[3]); LocalFree(argv); return r; }
+    if (argc >= 3 && wcscmp(argv[1], L"--monitor") == 0) { g_startedInMonitorMode = true; g_startupMonitorRoot = argv[2]; }
     if (argv) LocalFree(argv);
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&controls);
     LoadSettings();
@@ -513,7 +910,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_progressBar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 18, 58, 340, 18, g_progress, nullptr, instance, nullptr);
     CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 282, 88, 76, 28, g_progress, reinterpret_cast<HMENU>(IDC_CANCEL), instance, nullptr);
     g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = g_main; g_nid.uID = ID_TRAY; g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; g_nid.uCallbackMessage = WM_TRAY; g_nid.hIcon = mainClass.hIcon; wcscpy_s(g_nid.szTip, L"Unlock Portable"); Shell_NotifyIconW(NIM_ADD, &g_nid);
-    ShowWindow(g_main, SW_SHOWNORMAL);
+    if (g_startedInMonitorMode) {
+        if (!StartMonitor(g_startupMonitorRoot, false)) DestroyWindow(g_main);
+    } else {
+        ShowWindow(g_main, SW_SHOWNORMAL);
+    }
     UpdateWindow(g_main);
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     CloseHandle(g_cancel); return static_cast<int>(msg.wParam);
