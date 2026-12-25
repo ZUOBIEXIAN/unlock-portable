@@ -2,32 +2,50 @@
     [Parameter(Position = 0)][string]$SourcePath,
     [Parameter(Position = 1)][string]$DestinationPath,
     [Alias('s')][switch]$ScanOnly,
-    [switch]$Help,
+    [Alias('M')][switch]$Monitor,
+    [ValidateRange(1, 32)][int]$W = 4,
     [switch]$NoProgress,
-    [switch]$Library,
-    [ValidateRange(1, 32)][int]$W = 4
+    [Alias('Ms')][switch]$MonitorStatus,
+    [Alias('Mx')][switch]$MonitorStop,
+    [switch]$Help,
+    [switch]$MonitorWorker,
+    [switch]$Library
 )
 
 $ErrorActionPreference = 'Stop'
 
 function Show-UnlockHelp {
     Write-Host @'
-用法：unlock <文件或文件夹> [输出路径] [-s]
+用法：unlock <源路径> [目标路径] [参数]
+参数顺序：源路径 目标路径 -s/-M -W -NoProgress -Ms/-Mx（大小写不敏感）
 
-  unlock "D:\资料\文件.docx"           原位解密单个文件
-  unlock "D:\资料"                     递归识别并原位解密
-  unlock "D:\资料" -s                  只扫描，不写入（-ScanOnly 也可用）
-  unlock "D:\资料" -W 8                指定并行线程数（默认 4，范围 1-32）
-  unlock "D:\资料\文件.docx" "D:\输出.docx"
-  unlock "D:\资料" "D:\输出目录"      按相对路径导出匹配文件
+位置参数：
+  <源路径>          文件或文件夹（必填；-Ms/-Mx 除外）
+  [目标路径]        输出文件或目录（可选，省略时原位解密）
 
-无需 Node.js、联网或安装加密软件。支持已验证的版本 9 / RC4 模式。
-普通文件跳过；损坏或不支持的加密头会报告并保留原文件。
-默认原位替换。重要文件请先备份；本格式没有正文认证校验。
+开关参数：
+  -s, -ScanOnly     只扫描
+  -M, -Monitor      后台监控，新增加密文件自动解密
+  -W <n>            并行线程数（默认 4，1-32）
+  -NoProgress       关闭进度显示
+  -Ms, -MonitorStatus  查看监控状态
+  -Mx, -MonitorStop    关闭监控（带文件夹关单个，不带关全部）
+  -Help             显示帮助
+
+示例：
+  unlock "D:\资料\示例.docx"
+  unlock "D:\资料"
+  unlock "D:\资料\示例.docx" "D:\输出.docx"
+  unlock "D:\资料" "D:\输出目录"
+  unlock "D:\资料" -s
+  unlock "D:\资料" -M
+  unlock "D:\资料" -W 8
+  unlock -Ms
+  unlock -Mx
 '@
 }
 
-if ($Help -or $SourcePath -in @('--help', '-h', '/?') -or (-not $SourcePath -and -not $Library)) {
+if ($Help -or $SourcePath -in @('--help', '-h', '/?') -or (-not $SourcePath -and -not $Library -and -not $MonitorStatus -and -not $MonitorStop)) {
     Show-UnlockHelp
     exit 0
 }
@@ -561,6 +579,202 @@ function Test-UnlockKeys {
 function Hide-UnlockCursor { try { [Console]::CursorVisible = $false } catch { } }
 function Show-UnlockCursor { try { [Console]::CursorVisible = $true } catch { } }
 
+function Get-UnlockMonitorDir {
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\unlock-cli'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return $dir
+}
+
+function Get-UnlockMonitorKey([string]$Root) {
+    $normalized = $Root.TrimEnd('\').ToLowerInvariant()
+    $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))
+    return ([BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()).Substring(0, 12)
+}
+
+function Get-UnlockMonitorStatePath([string]$Root) {
+    return (Join-Path (Get-UnlockMonitorDir) ('monitor-state-' + (Get-UnlockMonitorKey $Root) + '.json'))
+}
+
+function Get-UnlockMonitorStopPath([string]$Root) {
+    return (Join-Path (Get-UnlockMonitorDir) ('monitor-stop-' + (Get-UnlockMonitorKey $Root) + '.flag'))
+}
+
+function Get-UnlockMonitorStateFor([string]$Root) {
+    $path = Get-UnlockMonitorStatePath $Root
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try { $state = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { return $null }
+    if (-not (Get-Process -Id $state.Pid -ErrorAction SilentlyContinue)) { return $null }
+    return $state
+}
+
+function Get-UnlockMonitorStates {
+    $dir = Get-UnlockMonitorDir
+    Remove-Item -LiteralPath (Join-Path $dir 'monitor-state.json') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $dir 'monitor-stop.flag') -Force -ErrorAction SilentlyContinue
+    $result = @()
+    Get-ChildItem -LiteralPath $dir -Filter 'monitor-state-*.json' -ErrorAction SilentlyContinue | ForEach-Object {
+        $state = $null
+        try { $state = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json } catch { }
+        if ($state -and (Get-Process -Id $state.Pid -ErrorAction SilentlyContinue)) { $result += $state }
+        else { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    return $result
+}
+
+function Show-MonitorStatus {
+    $states = @(Get-UnlockMonitorStates)
+    if ($states.Count -eq 0) {
+        Write-Host '未在监控。' -ForegroundColor Cyan
+        exit 0
+    }
+    foreach ($state in $states) {
+        Write-Host "正在监控：$($state.Root)"
+        Write-Host "进程 PID：$($state.Pid)  启动时间：$($state.Started)  线程数：$($state.Workers)"
+    }
+    exit 0
+}
+
+function Stop-UnlockMonitor([string]$Root) {
+    $states = @()
+    if ($Root) {
+        $one = Get-UnlockMonitorStateFor $Root
+        if ($one) { $states = @($one) }
+    } else {
+        $states = @(Get-UnlockMonitorStates)
+    }
+    if ($states.Count -eq 0) {
+        Write-Host '未在监控。' -ForegroundColor Cyan
+        exit 0
+    }
+    $pids = @()
+    foreach ($state in $states) {
+        New-Item -ItemType File -Path (Get-UnlockMonitorStopPath $state.Root) -Force | Out-Null
+        Write-Host "正在关闭监控（PID $($state.Pid)）：$($state.Root)"
+        $pids += [int]$state.Pid
+    }
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $alive = @($pids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($alive.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $forced = $false
+    foreach ($pidValue in $pids) {
+        if (Get-Process -Id $pidValue -ErrorAction SilentlyContinue) {
+            Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue
+            $forced = $true
+        }
+    }
+    if ($forced) { Write-Host '部分监控进程未在限时内退出，已强制停止。' -ForegroundColor DarkYellow }
+    else { Write-Host '监控已关闭。' -ForegroundColor Cyan }
+    foreach ($state in $states) {
+        Remove-Item -LiteralPath (Get-UnlockMonitorStatePath $state.Root) -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Get-UnlockMonitorStopPath $state.Root) -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
+}
+
+function Invoke-DecryptPass([string[]]$Files, [bool]$ShowProgress) {
+    $job = [UnlockPortable.EngineV2]::StartBatch($Files, $Files, $W)
+    if ($ShowProgress -and -not $NoProgress) { Hide-UnlockCursor }
+    while (-not $job.Task.IsCompleted) {
+        if ($ShowProgress) { Test-UnlockKeys }
+        if ($ShowProgress -and -not $NoProgress -and -not [UnlockPortable.EngineV2]::CancelRequested) { Show-Bar '解密' $job.Done $job.Total }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($ShowProgress -and -not $NoProgress -and -not [UnlockPortable.EngineV2]::CancelRequested) {
+        Show-Bar '解密' $job.Total $job.Total
+        Write-Host ''
+    }
+    if ($ShowProgress) { Show-UnlockCursor }
+    return $job.Task.Result
+}
+
+function Start-UnlockMonitorWorker([string]$Root) {
+    $existing = Get-UnlockMonitorStateFor $Root
+    if ($null -ne $existing) { throw "该文件夹已在监控中：$Root（PID $($existing.Pid)）。重复启动已拒绝，先运行 unlock -MonitorStop 关闭。" }
+    $dir = Get-UnlockMonitorDir
+    $logPath = Join-Path $dir ('monitor-' + (Get-UnlockMonitorKey $Root) + '.log')
+    $core = Join-Path $PSScriptRoot 'unlock-core.ps1'
+    $commandLine = 'cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $core + '" -MonitorWorker "' + $Root + '" -W ' + $W + ' >> "' + $logPath + '" 2>&1'
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine }
+    if ($created.ReturnValue -ne 0) { throw "后台监控启动失败（Win32_Process.Create 返回 $($created.ReturnValue)）。" }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $state = Get-UnlockMonitorStateFor $Root
+        if ($null -ne $state) {
+            Write-Host "监控已在后台运行（PID $($state.Pid)，日志：$logPath）" -ForegroundColor Cyan
+            Write-Host "监控目录：$Root"
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "后台监控进程未就绪，请查看日志：$logPath"
+}
+
+function Invoke-UnlockMonitor([string]$Root) {
+    $statePath = Get-UnlockMonitorStatePath $Root
+    $stopPath = Get-UnlockMonitorStopPath $Root
+    $existing = Get-UnlockMonitorStateFor $Root
+    if ($null -ne $existing) { throw "该文件夹已在监控中：$Root（PID $($existing.Pid)）。重复启动已拒绝，先运行 unlock -MonitorStop 关闭。" }
+    Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+    @{ Pid = $PID; Root = $Root; Started = (Get-Date).ToString('s'); Workers = $W } | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    $watcher = New-Object IO.FileSystemWatcher
+    $watcher.Path = $Root
+    $watcher.IncludeSubdirectories = $true
+    $watcher.NotifyFilter = [IO.NotifyFilters]::FileName -bor [IO.NotifyFilters]::LastWrite -bor [IO.NotifyFilters]::Size
+    $watcher.EnableRaisingEvents = $true
+    try {
+        $scan = Find-UnlockFiles $Root
+        Write-Host "扫描完成：已扫描 $($scan.Scanned) 个，匹配 $($scan.Files.Count) 个，普通文件 $($scan.Plain) 个"
+        $failures = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($issue in $scan.Issues) { $failures.Add($issue) }
+        $failed = $scan.Invalid + $scan.Unsupported + $scan.Errors
+        if ($scan.Files.Count -gt 0) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $outcomes = Invoke-DecryptPass ([string[]]$scan.Files.ToArray()) $true
+            $success = 0
+            foreach ($outcome in $outcomes) {
+                if ($outcome.Ok) { $success++ }
+                elseif (-not $outcome.Cancelled) { $failed++; $failures.Add("$($outcome.Source) — $($outcome.Error)") }
+            }
+            Show-Report $success $failed $sw.Elapsed.TotalSeconds $failures
+        } elseif ($failures.Count -gt 0) {
+            Show-Failures $failures
+        }
+        if ([UnlockPortable.EngineV2]::CancelRequested) { return }
+        Write-Host "正在监控：$Root（新增加密文件将自动解密，unlock -MonitorStop 关闭）" -ForegroundColor Cyan
+        $NoProgress = $true
+        $lastSafety = Get-Date
+        while (-not (Test-Path -LiteralPath $stopPath)) {
+            $changed = $watcher.WaitForChanged([IO.WatcherChangeTypes]::All, 1000)
+            $byEvent = (-not $changed.TimedOut)
+            if ($byEvent) {
+                while ($true) {
+                    $more = $watcher.WaitForChanged([IO.WatcherChangeTypes]::All, 500)
+                    if ($more.TimedOut) { break }
+                }
+            }
+            $due = $byEvent
+            if (((Get-Date) - $lastSafety).TotalSeconds -ge 60) { $due = $true }
+            if (-not $due) { continue }
+            $lastSafety = Get-Date
+            $scan2 = Find-UnlockFiles $Root
+            if ($scan2.Files.Count -gt 0) {
+                $outcomes2 = Invoke-DecryptPass ([string[]]$scan2.Files.ToArray()) $false
+                $decrypted = @($outcomes2 | Where-Object { $_.Ok }).Count
+                if ($decrypted -gt 0) { Write-Host ("[{0}] 自动解密 {1} 个文件" -f (Get-Date).ToString('HH:mm:ss'), $decrypted) -ForegroundColor Cyan }
+            }
+            if ($byEvent -and $scan2.Issues.Count -gt 0) { Show-Failures $scan2.Issues }
+        }
+    } finally {
+        $watcher.EnableRaisingEvents = $false
+        $watcher.Dispose()
+        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Find-UnlockFiles([string]$Root) {
     $job = [UnlockPortable.EngineV2]::StartScan($Root, $W)
     if (-not $NoProgress) { Hide-UnlockCursor }
@@ -590,12 +804,28 @@ if ($Library) { return }
 
 try {
     [UnlockPortable.EngineV2]::InstallCancelHandler()
+    if ($MonitorStatus) { Show-MonitorStatus }
+    if ($MonitorStop) {
+        $stopRoot = $null
+        if ($SourcePath) {
+            try { $stopRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourcePath) }
+            catch { $stopRoot = [IO.Path]::GetFullPath($SourcePath) }
+        }
+        Stop-UnlockMonitor $stopRoot
+    }
     $sourceItem = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
     if ($sourceItem.PSProvider.Name -ne 'FileSystem') { throw '只支持本地或网络文件系统路径。' }
     if ($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '不处理符号链接或重解析点。' }
     $source = $sourceItem.FullName
     $destination = $null
     if ($DestinationPath) { $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestinationPath) }
+    if ($Monitor -or $MonitorWorker) {
+        if ($DestinationPath) { throw '监控模式不支持输出路径。' }
+        if ($ScanOnly) { throw '监控模式不能与 -ScanOnly 同时使用。' }
+        if (-not $sourceItem.PSIsContainer) { throw '监控模式只支持文件夹。' }
+        if ($MonitorWorker) { Invoke-UnlockMonitor $source } else { Start-UnlockMonitorWorker $source }
+        exit 0
+    }
     $files = New-Object 'System.Collections.Generic.List[string]'
     $failed = 0
     $failures = New-Object 'System.Collections.Generic.List[string]'
