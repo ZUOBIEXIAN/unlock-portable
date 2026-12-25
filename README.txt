@@ -49,6 +49,7 @@ Install.bat            双击安装/更新入口
 README.txt             本说明
 bin\unlock.cmd         命令入口（安装时与下面文件一起复制到安装目录）
 bin\unlock-core.ps1    识别与解密逻辑
+bin\unlock-engine.cs   引擎源码（安装时编译为 DLL；无 DLL 时回落到内嵌源码）
 setup\install.ps1      安装、配置 PATH、清理旧版 unlock
 setup\update.ps1       在线更新脚本
 tests\compatibility.ps1  可选兼容自测：

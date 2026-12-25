@@ -17,7 +17,7 @@
         Write-Host ('Downloaded current snapshot: {0:N1} KB (no Git history).' -f ((Get-Item -LiteralPath $archive).Length / 1KB))
         Expand-Archive -LiteralPath $archive -DestinationPath $expanded -ErrorAction Stop
         $package = Join-Path $expanded 'unlock-portable-main'
-        foreach ($relative in @('bin\unlock-core.ps1', 'bin\unlock.cmd', 'setup\install.ps1')) {
+        foreach ($relative in @('bin\unlock-core.ps1', 'bin\unlock.cmd', 'bin\unlock-engine.cs', 'setup\install.ps1')) {
             $p = Join-Path $package $relative
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Incomplete download: $relative" }
         }
@@ -26,7 +26,7 @@
         & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'setup\install.ps1')
         if ($LASTEXITCODE -ne 0) { throw 'Installer reported a failure. Review the message above.' }
         $installed = Join-Path $env:LOCALAPPDATA 'Programs\unlock-cli'
-        foreach ($name in @('unlock-core.ps1', 'unlock.cmd')) {
+        foreach ($name in @('unlock-core.ps1', 'unlock.cmd', 'unlock-engine.cs')) {
             $expected = (Get-FileHash -LiteralPath (Join-Path $package ('bin\' + $name)) -Algorithm SHA256).Hash
             $actual = (Get-FileHash -LiteralPath (Join-Path $installed $name) -Algorithm SHA256).Hash
             if ($actual -ne $expected) { throw "Installed file verification failed: $name" }

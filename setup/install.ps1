@@ -96,6 +96,19 @@ try {
         $to = Join-Path $dst $name
         if ([IO.Path]::GetFullPath($from) -ine [IO.Path]::GetFullPath($to)) { Copy-Item -LiteralPath $from -Destination $to -Force }
     }
+    $engineSource = Join-Path $src 'unlock-engine.cs'
+    if (Test-Path -LiteralPath $engineSource) {
+        $engineDest = Join-Path $dst 'unlock-engine.cs'
+        if ([IO.Path]::GetFullPath($engineSource) -ine [IO.Path]::GetFullPath($engineDest)) { Copy-Item -LiteralPath $engineSource -Destination $engineDest -Force }
+        $engineDll = Join-Path $dst 'unlock-engine.dll'
+        try {
+            Add-Type -Path $engineDest -OutputAssembly $engineDll -OutputType Library -ErrorAction Stop
+            Write-Host 'Engine DLL compiled: unlock-engine.dll'
+        } catch {
+            Write-Warning "Engine DLL compile failed, falling back to embedded engine: $($_.Exception.Message)"
+            Remove-Item -LiteralPath $engineDll -Force -ErrorAction SilentlyContinue
+        }
+    }
     & (Join-Path $dst 'unlock.cmd') -Help
     if ($LASTEXITCODE -ne 0) { throw 'New command verification failed.' }
 

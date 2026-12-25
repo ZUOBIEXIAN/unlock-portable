@@ -50,14 +50,19 @@ if ($Help -or $SourcePath -in @('--help', '-h', '/?') -or (-not $SourcePath -and
     exit 0
 }
 
-# C# is compiled in memory by PowerShell's built-in Add-Type/.NET support.
-# No external executable, package, driver, Node.js, or downloaded compiler is used.
+# 引擎优先加载同目录预编译 DLL（unlock-engine.dll，由 unlock-engine.cs 编译），缺失时回落到内嵌源码编译。
+# 更新引擎后必须重新编译 DLL 或删除它，否则会加载旧引擎。
 if (-not ('UnlockPortable.EngineV2' -as [type])) {
+    $engineDll = Join-Path $PSScriptRoot 'unlock-engine.dll'
+    if (Test-Path -LiteralPath $engineDll) {
+        Add-Type -Path $engineDll
+    } else {
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -347,85 +352,196 @@ namespace UnlockPortable {
             return job;
         }
 
-        static ScanResult RunScan(string root, int workers, ScanJob job) {
+        static ScanResult RunScan(string root, int workers, ScanJob job)
+        {
             ScanResult result = new ScanResult();
             Regex temporaryPattern = new Regex("^unlock_[0-9a-f]{32}_.+\\.tmp$", RegexOptions.IgnoreCase);
-            Stack<string> pending = new Stack<string>();
-            List<string> candidates = new List<string>();
             uint rootAttributes = GetFileAttributesW(root);
-            if (rootAttributes == UInt32.MaxValue) {
+            if (rootAttributes == UInt32.MaxValue)
+            {
                 result.Errors++;
                 result.Issues.Add("读取失败：" + root + " — " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
                 return result;
             }
-            if ((rootAttributes & FileAttributeReparsePoint) != 0) {
+            if ((rootAttributes & FileAttributeReparsePoint) != 0)
+            {
                 result.Links++;
                 return result;
             }
-            if ((rootAttributes & FileAttributeDirectory) == 0) candidates.Add(root);
-            else pending.Push(root);
-            while (pending.Count > 0) {
-                WaitWhilePaused();
-                if (CancelRequested) throw new OperationCanceledException("扫描已取消");
-                string directory = pending.Pop();
-                FindData data;
-                string pattern = Path.Combine(directory, "*");
-                IntPtr handle = FindFirstFileExW(pattern, 0, out data, 0, IntPtr.Zero, FindFirstExLargeFetch);
-                if (handle == new IntPtr(-1)) {
-                    int firstError = Marshal.GetLastWin32Error();
-                    if (firstError == 87 || firstError == 50)
-                        handle = FindFirstFileW(pattern, out data);
-                }
-                if (handle == new IntPtr(-1)) {
-                    int error = Marshal.GetLastWin32Error();
-                    if (error != ErrorFileNotFound && error != ErrorNoMoreFiles) {
-                        result.Errors++;
-                        result.Issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
-                    }
-                    continue;
-                }
-                try {
-                    do {
-                        WaitWhilePaused();
-                        if (CancelRequested) throw new OperationCanceledException("扫描已取消");
-                        string name = data.FileName;
-                        if (name == "." || name == "..") continue;
-                        string entry = Path.Combine(directory, name);
-                        if ((data.Attributes & FileAttributeReparsePoint) != 0) { result.Links++; continue; }
-                        if ((data.Attributes & FileAttributeDirectory) != 0) { pending.Push(entry); continue; }
-                        if (!temporaryPattern.IsMatch(name)) candidates.Add(entry);
-                    } while (FindNextFileW(handle, out data));
-                    int error = Marshal.GetLastWin32Error();
-                    if (error != ErrorNoMoreFiles) {
-                        result.Errors++;
-                        result.Issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
-                    }
-                } finally { FindClose(handle); }
-            }
-            job.Total = candidates.Count;
 
-            HeaderInfo[] infos = new HeaderInfo[candidates.Count];
-            string[] failures = new string[candidates.Count];
-            Parallel.For(0, candidates.Count, new ParallelOptions {MaxDegreeOfParallelism = workers}, i => {
-                WaitWhilePaused();
-                if (!CancelRequested) {
-                    try { infos[i] = WithReadablePath(candidates[i], p => Inspect(p)); }
-                    catch (Exception ex) { failures[i] = ex.GetBaseException().Message; }
+            // 流水线扫描：枚举线程并行游走目录（不排除任何目录），识别线程同时消费候选文件。
+            // 小于加密头尺寸的文件直接判普通文件：用枚举返回的大小，不必打开。
+            var dirQueue = new ConcurrentQueue<string>();
+            var fileQueue = new ConcurrentQueue<string>();
+            var matched = new ConcurrentBag<string>();
+            var issues = new ConcurrentBag<string>();
+            int pendingDirs = 0;
+            int plain = 0, invalid = 0, unsupported = 0, errors = 0, links = 0, scanned = 0;
+            var traversalDone = new ManualResetEventSlim(false);
+
+            ThreadStart traverseWorker = () =>
+            {
+                while (true)
+                {
+                    WaitWhilePaused();
+                    if (CancelRequested) break;
+                    string directory;
+                    if (!dirQueue.TryDequeue(out directory))
+                    {
+                        if (Volatile.Read(ref pendingDirs) == 0) break;
+                        Thread.Sleep(1);
+                        continue;
+                    }
+                    try
+                    {
+                        FindData data;
+                        string pattern = Path.Combine(directory, "*");
+                        IntPtr handle = FindFirstFileExW(pattern, 0, out data, 0, IntPtr.Zero, FindFirstExLargeFetch);
+                        if (handle == new IntPtr(-1))
+                        {
+                            int firstError = Marshal.GetLastWin32Error();
+                            if (firstError == 87 || firstError == 50)
+                                handle = FindFirstFileW(pattern, out data);
+                        }
+                        if (handle == new IntPtr(-1))
+                        {
+                            int error = Marshal.GetLastWin32Error();
+                            if (error != ErrorFileNotFound && error != ErrorNoMoreFiles)
+                            {
+                                Interlocked.Increment(ref errors);
+                                issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
+                            }
+                            continue;
+                        }
+                        try
+                        {
+                            do
+                            {
+                                WaitWhilePaused();
+                                if (CancelRequested) break;
+                                string name = data.FileName;
+                                if (name == "." || name == "..") continue;
+                                string entry = Path.Combine(directory, name);
+                                if ((data.Attributes & FileAttributeReparsePoint) != 0) { Interlocked.Increment(ref links); continue; }
+                                if ((data.Attributes & FileAttributeDirectory) != 0)
+                                {
+                                    Interlocked.Increment(ref pendingDirs);
+                                    dirQueue.Enqueue(entry);
+                                    continue;
+                                }
+                                if (temporaryPattern.IsMatch(name)) continue;
+                                long size = (((long)data.FileSizeHigh) << 32) | (long)data.FileSizeLow;
+                                Interlocked.Increment(ref scanned);
+                                if (size < HeaderSize)
+                                {
+                                    Interlocked.Increment(ref plain);
+                                    continue;
+                                }
+                                fileQueue.Enqueue(entry);
+                                Interlocked.Increment(ref job.Total);
+                            } while (FindNextFileW(handle, out data));
+                            if (!CancelRequested)
+                            {
+                                int error = Marshal.GetLastWin32Error();
+                                if (error != ErrorNoMoreFiles)
+                                {
+                                    Interlocked.Increment(ref errors);
+                                    issues.Add("目录读取失败：" + directory + " — " + new System.ComponentModel.Win32Exception(error).Message);
+                                }
+                            }
+                        }
+                        finally { FindClose(handle); }
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref pendingDirs);
+                    }
                 }
-                Interlocked.Increment(ref job.Done);
-            });
+            };
+
+            ThreadStart inspectWorker = () =>
+            {
+                while (true)
+                {
+                    WaitWhilePaused();
+                    if (CancelRequested) return;
+                    string candidate;
+                    if (!fileQueue.TryDequeue(out candidate))
+                    {
+                        if (traversalDone.IsSet) return;
+                        Thread.Sleep(1);
+                        continue;
+                    }
+                    try
+                    {
+                        HeaderInfo info = WithReadablePath(candidate, p => Inspect(p));
+                        switch (info.Kind)
+                        {
+                            case "Supported": matched.Add(candidate); break;
+                            case "Plain": Interlocked.Increment(ref plain); break;
+                            case "Invalid": Interlocked.Increment(ref invalid); issues.Add("损坏或不完整：" + candidate + " — " + info.Reason); break;
+                            case "Unsupported": Interlocked.Increment(ref unsupported); issues.Add("暂不支持：" + candidate + " — " + info.Reason); break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref errors);
+                        issues.Add("读取失败：" + candidate + " — " + ex.GetBaseException().Message);
+                    }
+                    Interlocked.Increment(ref job.Done);
+                }
+            };
+
+            try
+            {
+                var inspectThreads = new List<Thread>();
+                for (int i = 0; i < workers; i++)
+                {
+                    var thread = new Thread(inspectWorker);
+                    thread.IsBackground = true;
+                    inspectThreads.Add(thread);
+                    thread.Start();
+                }
+                if ((rootAttributes & FileAttributeDirectory) == 0)
+                {
+                    fileQueue.Enqueue(root);
+                    job.Total = 1;
+                    Interlocked.Increment(ref scanned);
+                    traversalDone.Set();
+                }
+                else
+                {
+                    Interlocked.Increment(ref pendingDirs);
+                    dirQueue.Enqueue(root);
+                    var traverseThreads = new List<Thread>();
+                    for (int i = 0; i < workers; i++)
+                    {
+                        var thread = new Thread(traverseWorker);
+                        thread.IsBackground = true;
+                        traverseThreads.Add(thread);
+                        thread.Start();
+                    }
+                    foreach (var thread in traverseThreads) thread.Join();
+                    traversalDone.Set();
+                }
+                foreach (var thread in inspectThreads) thread.Join();
+            }
+            finally
+            {
+                traversalDone.Dispose();
+            }
             if (CancelRequested) throw new OperationCanceledException("扫描已取消");
 
-            for (int i = 0; i < candidates.Count; i++) {
-                result.Scanned++;
-                if (failures[i] != null) { result.Errors++; result.Issues.Add("读取失败：" + candidates[i] + " — " + failures[i]); continue; }
-                switch (infos[i].Kind) {
-                    case "Supported": result.Files.Add(candidates[i]); break;
-                    case "Plain": result.Plain++; break;
-                    case "Invalid": result.Invalid++; result.Issues.Add("损坏或不完整：" + candidates[i] + " — " + infos[i].Reason); break;
-                    case "Unsupported": result.Unsupported++; result.Issues.Add("暂不支持：" + candidates[i] + " — " + infos[i].Reason); break;
-                }
-            }
+            result.Scanned = scanned;
+            result.Plain = plain;
+            result.Invalid = invalid;
+            result.Unsupported = unsupported;
+            result.Errors = errors;
+            result.Links = links;
+            result.Files = new List<string>(matched);
+            result.Issues = new List<string>(issues);
+            result.Files.Sort(StringComparer.OrdinalIgnoreCase);
+            result.Issues.Sort(StringComparer.OrdinalIgnoreCase);
             return result;
         }
 
@@ -519,6 +635,7 @@ namespace UnlockPortable {
     }
 }
 '@
+    }
 }
 
 function Invoke-WithReadablePath([string]$Path, [scriptblock]$Action) {
