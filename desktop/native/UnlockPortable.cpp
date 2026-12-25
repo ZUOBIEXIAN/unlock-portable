@@ -289,6 +289,10 @@ bool DecryptFile(const std::wstring& path, const std::function<void(uint64_t,uin
         if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
         if (!ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) { error = ErrorText(); ok = false; }
         if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) SetFileAttributesW(path.c_str(), attrs);
+        if (ok) {
+            HANDLE restore = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (restore != INVALID_HANDLE_VALUE) { SetFileTime(restore, nullptr, nullptr, &writeTime); CloseHandle(restore); }
+        }
     }
     if (!ok) DeleteFileW(temp.c_str());
     return ok;

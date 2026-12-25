@@ -228,6 +228,8 @@ namespace UnlockPortable {
             if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) throw new IOException("不处理符号链接或重解析点");
             if (!inPlace && (File.Exists(destination) || Directory.Exists(destination))) throw new IOException("输出文件已存在，拒绝覆盖：" + destination);
             string parent = Path.GetDirectoryName(destination);
+            bool parentExisted = Directory.Exists(parent);
+            DateTime parentWriteTime = parentExisted ? Directory.GetLastWriteTimeUtc(parent) : DateTime.MinValue;
             Directory.CreateDirectory(parent);
             string temporary = Path.Combine(parent, "unlock_" + Guid.NewGuid().ToString("N") + "_" + Path.GetFileName(destination) + ".tmp");
             byte[] stream = null;
@@ -287,6 +289,10 @@ namespace UnlockPortable {
                     File.Move(temporary, destination);
                 }
                 committed = true;
+                // Preserve the source timestamps so timestamp-based incremental
+                // builds do not treat the decrypted file (or its directory) as changed.
+                try { File.SetLastWriteTimeUtc(destination, originalWrite); } catch { }
+                if (parentExisted) { try { Directory.SetLastWriteTimeUtc(parent, parentWriteTime); } catch { } }
                 return new DecryptResult {Destination = destination, PlainBytes = plainBytes, SHA256 = digest};
             } finally {
                 if (stream != null) Array.Clear(stream, 0, stream.Length);
@@ -302,12 +308,18 @@ namespace UnlockPortable {
             string name = Path.GetFileName(path);
             string temporaryName = Path.GetFileNameWithoutExtension(name) + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".txt";
             string temporary = Path.Combine(directory, temporaryName);
+            DateTime directoryWriteTime = Directory.GetLastWriteTimeUtc(directory);
             File.Move(path, temporary);
             try {
                 return action(temporary);
             } finally {
+                Exception moveFailure = null;
                 try { File.Move(temporary, path); }
-                catch (Exception ex) { throw new IOException("无法自动改回 .ps1 名称，请手动把 " + temporary + " 改回 " + name + "：" + ex.Message, ex); }
+                catch (Exception ex) { moveFailure = ex; }
+                // Renaming in and out updates the directory timestamp; scans must
+                // not make untouched .ps1 files (or their directory) look changed.
+                try { Directory.SetLastWriteTimeUtc(directory, directoryWriteTime); } catch { }
+                if (moveFailure != null) throw new IOException("无法自动改回 .ps1 名称，请手动把 " + temporary + " 改回 " + name + "：" + moveFailure.Message, moveFailure);
             }
         }
 
@@ -496,36 +508,45 @@ function Invoke-WithReadablePath([string]$Path, [scriptblock]$Action) {
     $directory = Split-Path -Parent $Path
     $name = Split-Path -Leaf $Path
     $temporaryName = [IO.Path]::GetFileNameWithoutExtension($name) + '.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
+    $directoryWriteTime = (Get-Item -LiteralPath $directory).LastWriteTimeUtc
     Rename-Item -LiteralPath $Path -NewName $temporaryName -ErrorAction Stop
     $temporary = Join-Path $directory $temporaryName
     try { return & $Action $temporary }
     finally {
         try { Rename-Item -LiteralPath $temporary -NewName $name -ErrorAction Stop }
         catch { Write-Warning "无法自动改回 .ps1 名称，请手动把 $temporary 改回 $name：$($_.Exception.Message)" }
+        try { [IO.Directory]::SetLastWriteTimeUtc($directory, $directoryWriteTime) } catch { }
     }
 }
 
 function Show-Bar([string]$Label, [long]$Done, [long]$Total) {
-    $width = 32
-    $ratio = if ($Total -gt 0) { [Math]::Min(1.0, [double]$Done / $Total) } else { 0.0 }
-    $filled = [int][Math]::Floor($ratio * $width)
-    $fill = if ($ratio -lt 0.34) { 'Red' } elseif ($ratio -lt 0.7) { 'Yellow' } else { 'Green' }
-    $percent = [int][Math]::Floor($ratio * 100)
-    Write-Host "`r$Label " -NoNewline -ForegroundColor Cyan
-    Write-Host ('█' * $filled) -NoNewline -ForegroundColor $fill
-    Write-Host ('░' * ($width - $filled)) -NoNewline -ForegroundColor DarkGray
-    Write-Host (' {0,3}%  {1}/{2}          ' -f $percent, $Done, $Total) -NoNewline -ForegroundColor White
+    $spinFrames = @('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
+    $script:UnlockSpinIndex = ($script:UnlockSpinIndex + 1) % $spinFrames.Count
+    $spin = $spinFrames[$script:UnlockSpinIndex]
+    if ($Total -gt 0) {
+        $width = 20
+        $ratio = [Math]::Min(1.0, [double]$Done / $Total)
+        $filled = [int][Math]::Floor($ratio * $width)
+        $percent = [int][Math]::Floor($ratio * 100)
+        Write-Host "`r$Label $spin $(('━' * $filled))" -NoNewline -ForegroundColor Cyan
+        Write-Host ('─' * ($width - $filled)) -NoNewline -ForegroundColor DarkCyan
+        Write-Host (' {0,3}% ({1}/{2})          ' -f $percent, $Done, $Total) -NoNewline -ForegroundColor White
+    } else {
+        Write-Host "`r$Label $spin …          " -NoNewline -ForegroundColor Cyan
+    }
 }
 
 function Test-UnlockKeys {
     if ([Console]::IsInputRedirected) { return }
     if (-not [UnlockPortable.EngineV2]::ConsumeCtrlC()) { return }
     [UnlockPortable.EngineV2]::PauseRequested = $true
+    Show-UnlockCursor
     Write-Host ''
     while ($true) {
         $answer = "$(Read-Host '已暂停。是否退出？(Y 退出 / N 继续)')".Trim()
         if ($answer -ieq 'N') {
             [UnlockPortable.EngineV2]::PauseRequested = $false
+            Hide-UnlockCursor
             return
         }
         if ($answer -ieq 'Y') {
@@ -533,19 +554,24 @@ function Test-UnlockKeys {
             [UnlockPortable.EngineV2]::CancelRequested = $true
             return
         }
-        Write-Host '请输入 Y 或 N，然后按回车。' -ForegroundColor Yellow
+        Write-Host '请输入 Y 或 N，然后按回车。' -ForegroundColor DarkYellow
     }
 }
 
+function Hide-UnlockCursor { try { [Console]::CursorVisible = $false } catch { } }
+function Show-UnlockCursor { try { [Console]::CursorVisible = $true } catch { } }
+
 function Find-UnlockFiles([string]$Root) {
     $job = [UnlockPortable.EngineV2]::StartScan($Root, $W)
+    if (-not $NoProgress) { Hide-UnlockCursor }
     while (-not $job.Task.IsCompleted) {
         Test-UnlockKeys
         if (-not $NoProgress -and -not [UnlockPortable.EngineV2]::CancelRequested) { Show-Bar '扫描' $job.Done $job.Total }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
-    if ([UnlockPortable.EngineV2]::CancelRequested) { exit 1 }
+    if ([UnlockPortable.EngineV2]::CancelRequested) { Show-UnlockCursor; exit 1 }
     if (-not $NoProgress) { Show-Bar '扫描' $job.Total $job.Total; Write-Host '' }
+    Show-UnlockCursor
     $job.Task.Result
 }
 
@@ -608,15 +634,17 @@ try {
         }
         $batchStopwatch = [Diagnostics.Stopwatch]::StartNew()
         $job = [UnlockPortable.EngineV2]::StartBatch([string[]]$files.ToArray(), [string[]]$targets.ToArray(), $workers)
+        if (-not $NoProgress) { Hide-UnlockCursor }
         while (-not $job.Task.IsCompleted) {
             Test-UnlockKeys
             if (-not $NoProgress -and -not [UnlockPortable.EngineV2]::CancelRequested) { Show-Bar '解密' $job.Done $job.Total }
-            Start-Sleep -Milliseconds 100
+            Start-Sleep -Milliseconds 50
         }
         if (-not $NoProgress -and -not [UnlockPortable.EngineV2]::CancelRequested) {
             Show-Bar '解密' $job.Total $job.Total
             Write-Host ''
         }
+        Show-UnlockCursor
         $outcomes = $job.Task.Result
         $success = 0
         $skipped = 0
@@ -626,12 +654,13 @@ try {
             else { $failed++; $failures.Add("$($outcome.Source) — $($outcome.Error)") }
         }
         Show-Report $success $failed $batchStopwatch.Elapsed.TotalSeconds $failures
-        if ($skipped) { Write-Host "已取消：未处理 $skipped 个文件（正在处理的文件已完整结束，原文件状态正常）" -ForegroundColor Yellow }
+        if ($skipped) { Write-Host "已取消：未处理 $skipped 个文件（正在处理的文件已完整结束，原文件状态正常）" -ForegroundColor DarkYellow }
         if ($failed -or $skipped) { exit 1 }
         exit 0
     }
     $success = 0
     $decryptStopwatch = [Diagnostics.Stopwatch]::StartNew()
+    if (-not $NoProgress) { Hide-UnlockCursor }
     foreach ($file in $files) {
         $target = $file
         if ($destination) {
@@ -650,12 +679,14 @@ try {
             $failures.Add("$file — $($_.Exception.GetBaseException().Message)")
         }
     }
+    Show-UnlockCursor
     Show-Report $success $failed $decryptStopwatch.Elapsed.TotalSeconds $failures
     if ($failed) { exit 1 }
     exit 0
 } catch {
+    Show-UnlockCursor
     if ($_.Exception.GetBaseException() -is [OperationCanceledException]) {
-        Write-Host '已取消：扫描已停止，没有修改任何文件。' -ForegroundColor Yellow
+        Write-Host '已取消：扫描已停止，没有修改任何文件。' -ForegroundColor DarkYellow
         exit 1
     }
     Write-Warning $_.Exception.GetBaseException().Message

@@ -662,13 +662,18 @@ internal static class CryptoEngine
     public static HeaderInfo InspectReadable(string path)
     {
         if (!Path.GetExtension(path).Equals(".ps1", StringComparison.OrdinalIgnoreCase)) return Inspect(path);
-        string temporary = Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + "." + Guid.NewGuid().ToString("N")[..8] + ".txt");
+        string directory = Path.GetDirectoryName(path)!;
+        string temporary = Path.Combine(directory, Path.GetFileNameWithoutExtension(path) + "." + Guid.NewGuid().ToString("N")[..8] + ".txt");
+        DateTime directoryWriteTime = Directory.GetLastWriteTimeUtc(directory);
         File.Move(path, temporary);
         try { return Inspect(temporary); }
         finally
         {
+            Exception? moveFailure = null;
             try { File.Move(temporary, path); }
-            catch (Exception ex) { throw new IOException($"无法自动恢复 .ps1 文件名。临时文件位置：{temporary}", ex); }
+            catch (Exception ex) { moveFailure = ex; }
+            try { Directory.SetLastWriteTimeUtc(directory, directoryWriteTime); } catch { }
+            if (moveFailure is not null) throw new IOException($"无法自动恢复 .ps1 文件名。临时文件位置：{temporary}", moveFailure);
         }
     }
 
@@ -679,6 +684,7 @@ internal static class CryptoEngine
         string originalName = Path.GetFileName(source), directory = Path.GetDirectoryName(source)!;
         string readPath = source, renamedPath = "";
         bool ps1 = Path.GetExtension(source).Equals(".ps1", StringComparison.OrdinalIgnoreCase);
+        DateTime directoryWriteTime = ps1 ? Directory.GetLastWriteTimeUtc(directory) : DateTime.MinValue;
         if (ps1)
         {
             renamedPath = Path.Combine(directory, Path.GetFileNameWithoutExtension(source) + "." + Guid.NewGuid().ToString("N")[..8] + ".txt");
@@ -692,12 +698,16 @@ internal static class CryptoEngine
                 string restorePath = File.Exists(source) ? Path.Combine(directory, Path.GetFileNameWithoutExtension(source) + ".restored-" + Guid.NewGuid().ToString("N")[..8] + ".ps1") : source;
                 File.Move(renamedPath, restorePath);
             }
+            if (ps1) { try { Directory.SetLastWriteTimeUtc(directory, directoryWriteTime); } catch { } }
         }
     }
 
     private static void DecryptPath(string readableSource, string originalPath, Action<long, long>? progress)
     {
         string temp = Path.Combine(Path.GetDirectoryName(originalPath)!, "unlock_" + Guid.NewGuid().ToString("N") + "_" + Path.GetFileName(originalPath) + ".tmp");
+        string parentDirectory = Path.GetDirectoryName(originalPath)!;
+        bool parentExisted = Directory.Exists(parentDirectory);
+        DateTime parentWriteTime = parentExisted ? Directory.GetLastWriteTimeUtc(parentDirectory) : DateTime.MinValue;
         byte[]? key = null; bool committed = false; long plainBytes = 0, originalLength; string digest; DateTime writeTime = File.GetLastWriteTimeUtc(readableSource);
         try
         {
@@ -729,6 +739,8 @@ internal static class CryptoEngine
             try { File.Replace(temp, originalPath, null); }
             finally { if (readOnly && File.Exists(originalPath)) File.SetAttributes(originalPath, attrs); }
             committed = true;
+            try { File.SetLastWriteTimeUtc(originalPath, writeTime); } catch { }
+            if (parentExisted) { try { Directory.SetLastWriteTimeUtc(parentDirectory, parentWriteTime); } catch { } }
         }
         finally
         {
