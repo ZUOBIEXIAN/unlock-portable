@@ -36,10 +36,11 @@ unlock -Help                            查看帮助
   终端进度出现重影时可加 -NoProgress。
 - 本格式只有头部 CRC，没有正文校验，工具无法发现任意正文篡改。
 
-四、更新
-本地更新：取新版完整部署包解压后，双击 Install.bat。
-在线更新（需联网，仅在信任该 GitHub 仓库时执行下面这一行）：
+四、安装 / 更新
+本地安装/更新：取完整部署包解压后，双击 Install.bat。
+在线安装/更新（需联网，仅在信任该 GitHub 仓库时执行下面这一行）：
 (Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/ZUOBIEXIAN/unlock-portable/main/setup/update.ps1').Content | Invoke-Expression
+这一行同时适用于首次安装和覆盖更新：没装过自动安装，装过自动更新到最新版。
 它会下载同一份完整最新版部署包，安装后校验文件哈希并删除下载临时目录，
 当前 PowerShell 里可直接使用 unlock。
 
